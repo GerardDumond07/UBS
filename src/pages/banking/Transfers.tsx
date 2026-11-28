@@ -54,11 +54,15 @@ export function Transfers() {
         }),
       });
 
-      const data = (await res.json()) as {
-        ok?: boolean;
-        messageId?: string;
-        error?: string;
-      };
+      const rawText = await res.text();
+      let data: { ok?: boolean; messageId?: string; error?: string } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as { ok?: boolean; messageId?: string; error?: string };
+        } catch {
+          data = {};
+        }
+      }
 
       if (res.ok && data.ok) {
         updateTransferReceiptStatus(transfer.id, {
@@ -78,13 +82,14 @@ export function Transfers() {
         );
         addNotification({
           title: 'Accusé de réception envoyé',
-          detail: `Reçu ${transfer.reference} transmis par SMTP à ${transfer.beneficiaryEmail}.`,
+          detail: `Reçu ${transfer.reference} transmis par e-mail à ${transfer.beneficiaryEmail}.`,
           time: new Date().toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
           severity: 'info',
         });
       } else {
         const errMsg =
-          data.error || "L'envoi SMTP de l'accusé de réception a échoué.";
+          data.error ||
+          `Erreur serveur HTTP ${res.status} lors de l'envoi de l'e-mail (/api/send-receipt).`;
         updateTransferReceiptStatus(transfer.id, {
           receiptStatus: 'failed',
           receiptError: errMsg,
@@ -94,7 +99,7 @@ export function Transfers() {
         );
       }
     } catch {
-      const errMsg = 'Impossible de joindre le service d’envoi SMTP (/api/send-receipt).';
+      const errMsg = 'Impossible de joindre le service d’envoi (/api/send-receipt).';
       updateTransferReceiptStatus(transfer.id, {
         receiptStatus: 'failed',
         receiptError: errMsg,

@@ -1,4 +1,4 @@
-import { getSmtpStatus } from '../server/mailer';
+import { getSmtpStatus } from './_mailer';
 
 interface ApiRequest {
   method?: string;

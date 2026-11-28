@@ -6,7 +6,7 @@ import {
   getSmtpStatus,
   sendTransferReceiptEmail,
   validateReceiptPayload,
-} from './server/mailer.ts';
+} from './api/_mailer.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -46,8 +46,10 @@ async function startServer() {
       console.error('Erreur envoi SMTP accusé de réception:', errorObj.message);
       return res.status(502).json({
         ok: false,
-        code: 'SMTP_SEND_FAILED',
-        error: "L'envoi SMTP de l'accusé de réception a échoué. Vérifiez les paramètres du serveur SMTP.",
+        code: errorObj.code || 'SMTP_SEND_FAILED',
+        error:
+          errorObj.message ||
+          "L'envoi SMTP de l'accusé de réception a échoué. Vérifiez les paramètres du serveur SMTP.",
       });
     }
   });

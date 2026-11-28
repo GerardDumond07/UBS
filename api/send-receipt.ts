@@ -1,4 +1,4 @@
-import { sendTransferReceiptEmail, validateReceiptPayload } from '../server/mailer';
+import { sendTransferReceiptEmail, validateReceiptPayload } from './_mailer';
 
 interface ApiRequest {
   method?: string;
@@ -51,8 +51,10 @@ export default async function handler(req: ApiRequest, res: ApiResponse) {
     console.error('Erreur envoi SMTP accusé de réception:', errorObj.message);
     return res.status(502).json({
       ok: false,
-      code: 'SMTP_SEND_FAILED',
-      error: "L'envoi SMTP de l'accusé de réception a échoué. Vérifiez les paramètres du serveur SMTP.",
+      code: errorObj.code || 'SMTP_SEND_FAILED',
+      error:
+        errorObj.message ||
+        "L'envoi SMTP de l'accusé de réception a échoué. Vérifiez les paramètres du serveur SMTP.",
     });
   }
 }

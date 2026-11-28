@@ -15,11 +15,19 @@ export interface ReceiptPayload {
 
 export interface SmtpConfigStatus {
   configured: boolean;
+  missing: string[];
   host: string | null;
   port: number;
+  secure: boolean;
+  provider: 'smtp' | 'resend' | 'none';
 }
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+function cleanEnv(value: string | undefined): string {
+  if (!value) return '';
+  return value.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
 
 function stripHeaderBreaks(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
@@ -34,33 +42,84 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-export function getSmtpStatus(): SmtpConfigStatus {
-  const host = process.env.SMTP_HOST?.trim() || '';
-  const user = process.env.SMTP_USER?.trim() || '';
-  const pass = process.env.SMTP_PASS?.trim() || '';
-  const port = Number(process.env.SMTP_PORT || '587');
+function resolveSmtpSettings() {
+  const host = cleanEnv(process.env.SMTP_HOST);
+  const user = cleanEnv(process.env.SMTP_USER);
+  const pass = cleanEnv(process.env.SMTP_PASS);
+  const rawPort = Number(cleanEnv(process.env.SMTP_PORT) || '587');
+  const port = Number.isFinite(rawPort) && rawPort > 0 ? rawPort : 587;
+  const rawSecure = cleanEnv(process.env.SMTP_SECURE).toLowerCase();
+
+  // Port 465 always uses implicit TLS; port 587 uses STARTTLS (secure: false)
+  const secure = port === 465 ? true : port === 587 ? false : rawSecure === 'true';
+
+  const rawFrom = cleanEnv(process.env.SMTP_FROM);
+  const defaultFrom = EMAIL_REGEX.test(user) ? `UBS Suisse <${user}>` : user || 'UBS Suisse <no-reply@ubs.com>';
+  const from = stripHeaderBreaks(
+    !rawFrom || rawFrom.includes('no-reply@example.com') ? defaultFrom : rawFrom
+  );
+
+  const resendApiKey = cleanEnv(process.env.RESEND_API_KEY);
+
+  const missing: string[] = [];
+  if (!resendApiKey) {
+    if (!host) missing.push('SMTP_HOST');
+    if (!user) missing.push('SMTP_USER');
+    if (!pass) missing.push('SMTP_PASS');
+  }
 
   return {
-    configured: Boolean(host && user && pass),
-    host: host ? host : null,
-    port: Number.isFinite(port) && port > 0 ? port : 587,
+    host,
+    user,
+    pass,
+    port,
+    secure,
+    from,
+    resendApiKey,
+    missing,
   };
 }
 
-export function validateReceiptPayload(body: unknown): { ok: true; data: ReceiptPayload } | { ok: false; error: string } {
+export function getSmtpStatus(): SmtpConfigStatus {
+  const cfg = resolveSmtpSettings();
+  const hasSmtp = Boolean(cfg.host && cfg.user && cfg.pass);
+  const hasResend = Boolean(cfg.resendApiKey);
+
+  return {
+    configured: hasSmtp || hasResend,
+    missing: cfg.missing,
+    host: cfg.host || null,
+    port: cfg.port,
+    secure: cfg.secure,
+    provider: hasSmtp ? 'smtp' : hasResend ? 'resend' : 'none',
+  };
+}
+
+export function validateReceiptPayload(
+  body: unknown
+): { ok: true; data: ReceiptPayload } | { ok: false; error: string } {
   if (!body || typeof body !== 'object') {
     return { ok: false, error: 'Corps de requête invalide.' };
   }
 
   const raw = body as Record<string, unknown>;
-  const recipientName = typeof raw.recipientName === 'string' ? stripHeaderBreaks(raw.recipientName) : '';
-  const recipientEmail = typeof raw.recipientEmail === 'string' ? stripHeaderBreaks(raw.recipientEmail) : '';
-  const recipientIban = typeof raw.recipientIban === 'string' ? stripHeaderBreaks(raw.recipientIban) : '';
+  const recipientName =
+    typeof raw.recipientName === 'string' ? stripHeaderBreaks(raw.recipientName) : '';
+  const recipientEmail =
+    typeof raw.recipientEmail === 'string' ? stripHeaderBreaks(raw.recipientEmail) : '';
+  const recipientIbanRaw =
+    typeof raw.recipientIban === 'string' ? stripHeaderBreaks(raw.recipientIban) : '';
+  const recipientIbanClean = recipientIbanRaw.replace(/[\s-]+/g, '').toUpperCase();
   const reference = typeof raw.reference === 'string' ? stripHeaderBreaks(raw.reference) : '';
-  const senderName = typeof raw.senderName === 'string' ? stripHeaderBreaks(raw.senderName) : 'Marie Louperet';
+  const senderName =
+    typeof raw.senderName === 'string' ? stripHeaderBreaks(raw.senderName) : 'Marie Louperet';
   const senderIban = typeof raw.senderIban === 'string' ? stripHeaderBreaks(raw.senderIban) : '';
-  const transferRef = typeof raw.transferRef === 'string' ? stripHeaderBreaks(raw.transferRef) : '';
-  const executedAt = typeof raw.executedAt === 'string' ? stripHeaderBreaks(raw.executedAt) : new Date().toISOString();
+  const transferRef =
+    typeof raw.transferRef === 'string' ? stripHeaderBreaks(raw.transferRef) : '';
+  const executedAt =
+    typeof raw.executedAt === 'string'
+      ? stripHeaderBreaks(raw.executedAt)
+      : new Date().toISOString();
   const currency = raw.currency === 'CHF' ? 'CHF' : 'EUR';
   const amount = typeof raw.amount === 'number' ? raw.amount : Number(raw.amount);
 
@@ -70,7 +129,12 @@ export function validateReceiptPayload(body: unknown): { ok: true; data: Receipt
   if (!recipientEmail || recipientEmail.length > 254 || !EMAIL_REGEX.test(recipientEmail)) {
     return { ok: false, error: 'Adresse e-mail du bénéficiaire invalide.' };
   }
-  if (!recipientIban || recipientIban.length < 4 || recipientIban.length > 42 || !/^[A-Z0-9\s]+$/i.test(recipientIban)) {
+  if (
+    !recipientIbanClean ||
+    recipientIbanClean.length < 4 ||
+    recipientIbanClean.length > 42 ||
+    !/^[A-Z0-9]+$/i.test(recipientIbanClean)
+  ) {
     return { ok: false, error: 'IBAN du bénéficiaire invalide.' };
   }
   if (!Number.isFinite(amount) || amount <= 0 || amount > 100_000_000) {
@@ -88,7 +152,7 @@ export function validateReceiptPayload(body: unknown): { ok: true; data: Receipt
     data: {
       recipientName,
       recipientEmail,
-      recipientIban: recipientIban.toUpperCase(),
+      recipientIban: recipientIbanRaw.toUpperCase(),
       amount,
       currency,
       reference: reference || 'Virement bancaire',
@@ -100,29 +164,30 @@ export function validateReceiptPayload(body: unknown): { ok: true; data: Receipt
   };
 }
 
-export async function sendTransferReceiptEmail(payload: ReceiptPayload): Promise<{ messageId: string }> {
-  const host = process.env.SMTP_HOST?.trim();
-  const user = process.env.SMTP_USER?.trim();
-  const pass = process.env.SMTP_PASS?.trim();
-  const port = Number(process.env.SMTP_PORT || '587');
-  const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-  const from = stripHeaderBreaks(process.env.SMTP_FROM?.trim() || `UBS Suisse <${user}>`);
+export function formatSmtpErrorMessage(err: unknown, host: string, port: number): string {
+  const errorObj = err as Error & { code?: string; responseCode?: number; response?: string };
+  const code = errorObj.code || '';
+  const msg = errorObj.message || '';
 
-  if (!host || !user || !pass) {
-    const err = new Error("La configuration SMTP n'est pas renseignée côté serveur (SMTP_HOST, SMTP_USER, SMTP_PASS).");
-    (err as Error & { code?: string }).code = 'SMTP_NOT_CONFIGURED';
-    throw err;
+  if (code === 'EAUTH' || errorObj.responseCode === 535) {
+    return "Authentification SMTP refusée (EAUTH). Vérifiez SMTP_USER et SMTP_PASS (avec Gmail, utilisez un mot de passe d'application à 16 caractères).";
   }
+  if (code === 'ETIMEDOUT' || code === 'ESOCKET' || code === 'ECONNECTION' || code === 'ECONNREFUSED') {
+    return `Connexion au serveur SMTP impossible (${host}:${port}, ${code}). Vérifiez SMTP_HOST, SMTP_PORT (465 ou 587) et le pare-feu du fournisseur.`;
+  }
+  if (code === 'ENOTFOUND') {
+    return `Serveur SMTP introuvable (${host}). Vérifiez la valeur de SMTP_HOST dans Vercel.`;
+  }
+  if (code === 'EENVELOPE' || errorObj.responseCode === 550 || errorObj.responseCode === 553) {
+    return `Adresse expéditeur ou destinataire refusée par le serveur SMTP (${errorObj.response || msg}). Vérifiez SMTP_FROM.`;
+  }
+  return `Erreur SMTP (${code || 'SEND_ERROR'}) : ${msg}`;
+}
 
-  const transporter = nodemailer.createTransport({
-    host,
-    port: Number.isFinite(port) && port > 0 ? port : 587,
-    secure,
-    auth: {
-      user,
-      pass,
-    },
-  });
+export async function sendTransferReceiptEmail(
+  payload: ReceiptPayload
+): Promise<{ messageId: string }> {
+  const cfg = resolveSmtpSettings();
 
   const formattedAmount = payload.amount.toLocaleString('fr-FR', {
     minimumFractionDigits: 2,
@@ -204,13 +269,76 @@ export async function sendTransferReceiptEmail(payload: ReceiptPayload): Promise
   </body>
 </html>`;
 
-  const info = await transporter.sendMail({
-    from,
-    to: payload.recipientEmail,
-    subject,
-    text: textBody,
-    html: htmlBody,
-  });
+  if (cfg.host && cfg.user && cfg.pass) {
+    const transporter = nodemailer.createTransport({
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.secure,
+      requireTLS: cfg.port === 587,
+      connectionTimeout: 8000,
+      greetingTimeout: 8000,
+      socketTimeout: 10000,
+      tls: {
+        minVersion: 'TLSv1.2',
+      },
+      auth: {
+        user: cfg.user,
+        pass: cfg.pass,
+      },
+    });
 
-  return { messageId: info.messageId };
+    try {
+      const info = await transporter.sendMail({
+        from: cfg.from,
+        to: payload.recipientEmail,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+
+      return { messageId: info.messageId };
+    } catch (err) {
+      const wrapped = new Error(formatSmtpErrorMessage(err, cfg.host, cfg.port));
+      (wrapped as Error & { code?: string }).code = 'SMTP_SEND_FAILED';
+      throw wrapped;
+    }
+  }
+
+  if (cfg.resendApiKey) {
+    const resendRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${cfg.resendApiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: cleanEnv(process.env.SMTP_FROM) || 'UBS Suisse <onboarding@resend.dev>',
+        to: [payload.recipientEmail],
+        subject,
+        text: textBody,
+        html: htmlBody,
+      }),
+    });
+
+    const resendJson = (await resendRes.json().catch(() => ({}))) as {
+      id?: string;
+      message?: string;
+    };
+
+    if (!resendRes.ok || !resendJson.id) {
+      const err = new Error(
+        `Erreur Resend (${resendRes.status}) : ${resendJson.message || 'Échec d’envoi'}`
+      );
+      (err as Error & { code?: string }).code = 'SMTP_SEND_FAILED';
+      throw err;
+    }
+
+    return { messageId: resendJson.id };
+  }
+
+  const err = new Error(
+    `Configuration e-mail manquante sur le serveur (${cfg.missing.join(', ')}). Ajoutez ces variables dans Vercel > Settings > Environment Variables puis redéployez.`
+  );
+  (err as Error & { code?: string }).code = 'SMTP_NOT_CONFIGURED';
+  throw err;
 }
